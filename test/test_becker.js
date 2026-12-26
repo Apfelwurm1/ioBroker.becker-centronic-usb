@@ -38,6 +38,14 @@ try {
   assert.strictEqual(generatedUp, '0000000002010B008A0000001737B021010100202A');
   console.log('✓ Test Case 4 passed: Checksum adjusts correctly for UP command');
 
+  // Test case 5: Strict input validation
+  assert.throws(() => becker.generateCode('ZZZZZ', 1, becker.COMMANDS.UP, 0), /Invalid Becker unitId/);
+  assert.throws(() => becker.generateCode('1737b', 16, becker.COMMANDS.UP, 0), /Invalid Becker channel/);
+  assert.throws(() => becker.generateCode('1737b', -1, becker.COMMANDS.UP, 0), /Invalid Becker channel/);
+  assert.throws(() => becker.calculateChecksum('g'.repeat(40)), /40 hexadecimal/);
+  assert.throws(() => becker.calculateChecksum('1234'), /40 hexadecimal/);
+  console.log('✓ Test Case 5 passed: Invalid unitId, channel, and checksum inputs are rejected');
+
   console.log('\nAll Becker Centronic Protocol tests passed successfully!');
   process.exit(0);
 } catch (err) {

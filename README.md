@@ -48,6 +48,9 @@ For each configured Unit (e.g., `1737b`), the adapter automatically creates chan
 
 ## Changelog
 
+### 1.0.18 (2026-12-26)
+- (Apfelwurm1) Serialize Becker commands to protect rolling code order, clean up serial port listeners and release timers on reconnect/unload, trim/validate port path and channel/unitId inputs, and tighten hex validation in `lib/becker.js`
+
 ### 1.0.17 (2026-07-06)
 - (Apfelwurm1) Clean up devDependencies and remove mocha package to meet repository standard requirements
 

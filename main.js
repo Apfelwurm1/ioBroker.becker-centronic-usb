@@ -31,6 +31,8 @@ class BeckerCentronicUsb extends utils.Adapter {
 
         this.port = null;
         this.reconnectTimeout = null;
+        this.pendingTimeouts = new Set();
+        this.commandQueue = Promise.resolve();
         this.isClosing = false;
         this.portPath = '';
     }
@@ -42,13 +44,14 @@ class BeckerCentronicUsb extends utils.Adapter {
         this.log.info('Starting Becker Centronic USB adapter...');
 
         // Resolve port path (dropdown select or manual input)
-        this.portPath = this.config.manualMode ? this.config.serialPortManual : this.config.serialPort;
+        const rawPortPath = this.config.manualMode ? this.config.serialPortManual : this.config.serialPort;
+        this.portPath = typeof rawPortPath === 'string' ? rawPortPath.trim() : '';
 
         // 1. Initialize objects/states
         await this.initUnits();
 
         // 2. Open serial connection
-        if (this.portPath) {
+        if (this.portPath && (this.config.manualMode || this.portPath !== 'manual')) {
             this.openSerialPort();
         } else {
             this.log.warn('No serial port configured. Please configure a serial port in the adapter settings.');
@@ -167,8 +170,13 @@ class BeckerCentronicUsb extends utils.Adapter {
      */
     openSerialPort() {
         if (this.port) {
+            const oldPort = this.port;
+            this.port = null;
             try {
-                this.port.close();
+                oldPort.removeAllListeners();
+                if (oldPort.isOpen) {
+                    oldPort.close();
+                }
             } catch {
                 // ignore
             }
@@ -238,19 +246,40 @@ class BeckerCentronicUsb extends utils.Adapter {
     }
 
     /**
-     * Send command packet to Becker USB Stick
+     * Send command packet to Becker USB Stick (serialized via internal queue to protect rolling code order)
      *
      * @param {string} unitId 5-char hex
      * @param {number} channel 1-7
      * @param {number} cmdCode command hex code
      * @param {boolean} [skipRelease] skip automatic button release packet
      */
-    async sendBeckerCommand(unitId, channel, cmdCode, skipRelease = false) {
+    sendBeckerCommand(unitId, channel, cmdCode, skipRelease = false) {
+        this.commandQueue = this.commandQueue
+            .then(() => this._sendBeckerCommandInternal(unitId, channel, cmdCode, skipRelease))
+            .catch(err => {
+                this.log.error(`Unexpected error in Becker command queue: ${err.message}`);
+            });
+        return this.commandQueue;
+    }
+
+    /**
+     * Internal implementation that sends a single command packet
+     *
+     * @param {string} unitId 5-char hex
+     * @param {number} channel 1-7
+     * @param {number} cmdCode command hex code
+     * @param {boolean} [skipRelease] skip automatic button release packet
+     */
+    async _sendBeckerCommandInternal(unitId, channel, cmdCode, skipRelease = false) {
+        if (this.isClosing) {
+            return;
+        }
+
         // 1. Get current increment
         const stateId = `units.${unitId}.increment`;
         const incState = await this.getStateAsync(stateId);
         let increment = incState ? parseInt(incState.val, 10) : 0;
-        if (isNaN(increment)) {
+        if (isNaN(increment) || increment < 0) {
             increment = 0;
         }
 
@@ -285,11 +314,16 @@ class BeckerCentronicUsb extends utils.Adapter {
                 await this.setStateAsync(stateId, increment + 1, true);
 
                 // 5. Automatically send RELEASE command after a short delay (250ms)
-                if (cmdCode !== becker.COMMANDS.RELEASE && !skipRelease) {
-                    this.setTimeout(async () => {
+                if (cmdCode !== becker.COMMANDS.RELEASE && !skipRelease && !this.isClosing) {
+                    const timeoutHandle = this.setTimeout(() => {
+                        this.pendingTimeouts.delete(timeoutHandle);
+                        if (this.isClosing) {
+                            return;
+                        }
                         this.log.debug(`Automatically sending RELEASE command after cmd ${cmdCode}...`);
-                        await this.sendBeckerCommand(unitId, channel, becker.COMMANDS.RELEASE, true);
+                        this.sendBeckerCommand(unitId, channel, becker.COMMANDS.RELEASE, true);
                     }, 250);
+                    this.pendingTimeouts.add(timeoutHandle);
                 }
             } catch (err) {
                 this.log.error(`Failed to write to serial port: ${err.message}`);
@@ -330,14 +364,18 @@ class BeckerCentronicUsb extends utils.Adapter {
             return;
         }
 
-        const unitId = parts[1];
+        const unitId = parts[1].toLowerCase();
+        if (!/^[0-9a-f]{5}$/.test(unitId)) {
+            return;
+        }
         const chStr = parts[2]; // e.g. "ch1"
         const stateName = parts[3]; // e.g. "up", "level"
 
-        const channel = parseInt(chStr.replace('ch', ''), 10);
-        if (isNaN(channel) || channel < 1 || channel > 7) {
+        const chMatch = /^ch([1-7])$/.exec(chStr);
+        if (!chMatch) {
             return;
         }
+        const channel = parseInt(chMatch[1], 10);
 
         if (stateName === 'level') {
             const levelVal = parseInt(state.val, 10);
@@ -411,7 +449,9 @@ class BeckerCentronicUsb extends utils.Adapter {
             }
 
             try {
-                const { SerialPort } = require('serialport');
+                if (!SerialPort) {
+                    throw new Error('serialport module could not be loaded.');
+                }
                 const ports = await SerialPort.list();
                 let currentValFound = false;
                 for (const port of ports) {
@@ -465,12 +505,24 @@ class BeckerCentronicUsb extends utils.Adapter {
             this.isClosing = true;
             if (this.reconnectTimeout) {
                 this.clearTimeout(this.reconnectTimeout);
+                this.reconnectTimeout = null;
             }
-            if (this.port && this.port.isOpen) {
-                this.port.close(() => {
-                    this.log.info('Closed serial port connection during unloading.');
+            for (const timeoutHandle of this.pendingTimeouts) {
+                this.clearTimeout(timeoutHandle);
+            }
+            this.pendingTimeouts.clear();
+            if (this.port) {
+                const portToClose = this.port;
+                this.port = null;
+                portToClose.removeAllListeners();
+                if (portToClose.isOpen) {
+                    portToClose.close(() => {
+                        this.log.info('Closed serial port connection during unloading.');
+                        callback();
+                    });
+                } else {
                     callback();
-                });
+                }
             } else {
                 callback();
             }
